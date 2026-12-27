@@ -11,30 +11,16 @@ export interface Transaction {
   frequency?: 'Daily' | 'Monthly' | 'One-time';
 }
 
-
-
-
-
 export type DebtDirection = 'receivable' | 'payable'; // receivable = আমি পাবো, payable = আমি দেবো
 
-export interface DebtRecord {
+export interface DebtPayment {
   id: string;
-  personName: string;
-  phone?: string;
-  direction: DebtDirection;
-  principalAmount: number;
-  paidAmount: number;
+  amount: number;
+  date: string; // YYYY-MM-DD
   note?: string;
-  createdAt: string; // YYYY-MM-DD
-  dueDate?: string;   // YYYY-MM-DD
-  settled: boolean;
 }
 
-
-
-
-
-export interface DebtPayment {
+export interface DebtAddition {
   id: string;
   amount: number;
   date: string; // YYYY-MM-DD
@@ -48,7 +34,8 @@ export interface DebtRecord {
   direction: DebtDirection;
   principalAmount: number;
   paidAmount: number;
-  payments: DebtPayment[]; // প্রতিটি কিস্তি/দেওয়া টাকার হিস্ট্রি
+  payments: DebtPayment[]; // প্রতিটি কিস্তি/দেওয়া টাকার হিস্ট্রি
+  additions?: DebtAddition[]; // বাকি থাকা অবস্থায় যোগ করা অতিরিক্ত বাকি
   note?: string;
   createdAt: string; // YYYY-MM-DD
   dueDate?: string;   // YYYY-MM-DD

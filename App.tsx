@@ -63,14 +63,16 @@ function mergeDebtRecords(localDebts: DebtRecord[], remoteDebts: DebtRecord[]): 
       map.set(item.id, {
         ...item,
         payments: normalizedPayments,
+        additions: [],
       });
       continue;
     }
 
     const mergedPayments = mergePayments(prev.payments ?? [], normalizedPayments);
     const paymentsSum = mergedPayments.reduce((sum, p) => sum + p.amount, 0);
+    const principal = item.principalAmount ?? prev.principalAmount ?? 0;
     const maxPaid = Math.min(
-      item.principalAmount,
+      principal,
       Math.max(prev.paidAmount ?? 0, item.paidAmount ?? 0, paymentsSum)
     );
 
@@ -79,9 +81,11 @@ function mergeDebtRecords(localDebts: DebtRecord[], remoteDebts: DebtRecord[]): 
       ...item,
       phone: item.phone ?? prev.phone,
       note: item.note ?? prev.note,
+      principalAmount: principal,
       payments: mergedPayments,
+      additions: [],
       paidAmount: maxPaid,
-      settled: maxPaid >= item.principalAmount,
+      settled: maxPaid >= principal,
     });
   }
 
@@ -119,6 +123,7 @@ export default function App() {
       const normalizedDebts = localDebts.map((d) => ({
         ...d,
         payments: mergePayments([], d.payments ?? []),
+        additions: [],
       }));
       setDebts(normalizedDebts);
     })();
@@ -223,16 +228,50 @@ export default function App() {
   };
 
   const handleAddDebt = async (
-    record: Omit<DebtRecord, 'id' | 'paidAmount' | 'payments' | 'settled' | 'createdAt'>
+    record: Omit<
+      DebtRecord,
+      'id' | 'paidAmount' | 'payments' | 'additions' | 'settled' | 'createdAt'
+    >
   ) => {
     const newDebt: DebtRecord = {
       ...record,
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       paidAmount: 0,
       payments: [],
+      additions: [],
       settled: false,
       createdAt: new Date().toISOString().slice(0, 10),
     };
+    const updatedDebts = [newDebt, ...debts];
+
+    setDebts(updatedDebts);
+    await saveLocalDebts(updatedDebts);
+
+    if (accessToken) {
+      await syncBothToDrive(accessToken, transactions, updatedDebts);
+    }
+  };
+
+  // প্রথম বাকির সাথে না মিশিয়ে আলাদা DebtRecord হিসেবে নতুন বাকি যোগ
+  const handleAddMoreDebt = async (debtId: string, extraAmount: number, note?: string) => {
+    const sourceRecord = debts.find((item) => item.id === debtId);
+    if (!sourceRecord) return;
+
+    const newDebt: DebtRecord = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      personName: sourceRecord.personName,
+      phone: sourceRecord.phone,
+      direction: sourceRecord.direction,
+      principalAmount: extraAmount,
+      paidAmount: 0,
+      payments: [],
+      additions: [],
+      note: note?.trim() || 'নতুন বাকি যোগ',
+      createdAt: new Date().toISOString().slice(0, 10),
+      dueDate: sourceRecord.dueDate,
+      settled: false,
+    };
+
     const updatedDebts = [newDebt, ...debts];
 
     setDebts(updatedDebts);
@@ -319,13 +358,64 @@ export default function App() {
     () => filterTransactionsByPeriod(transactions, filter),
     [transactions, filter]
   );
+
+  const debtCashflow = useMemo(() => {
+    let extraIncome = 0;
+    let extraExpense = 0;
+
+    const isInFilter = (dateStr: string) =>
+      filterTransactionsByPeriod(
+        [
+          {
+            _id: 'check',
+            title: 'check',
+            amount: 1,
+            type: 'income',
+            category: 'Debt',
+            date: dateStr,
+          },
+        ],
+        filter
+      ).length > 0;
+
+    for (const d of debts) {
+      const payments = d.payments ?? [];
+      const paymentsSum = payments.reduce((sum, p) => sum + p.amount, 0);
+
+      for (const p of payments) {
+        if (!isInFilter(p.date)) continue;
+        if (d.direction === 'receivable') {
+          extraIncome += p.amount; // বকেয়া টাকা পেলাম -> Main Income
+        } else {
+          extraExpense += p.amount; // বকেয়া টাকা দিলাম -> Main Expense
+        }
+      }
+
+      const fallbackPaid = Math.max((d.paidAmount ?? 0) - paymentsSum, 0);
+      if (fallbackPaid > 0 && isInFilter(d.createdAt)) {
+        if (d.direction === 'receivable') {
+          extraIncome += fallbackPaid;
+        } else {
+          extraExpense += fallbackPaid;
+        }
+      }
+    }
+
+    return { extraIncome, extraExpense };
+  }, [debts, filter]);
+
   const totalIncome = useMemo(
-    () => filtered.filter((t) => t.type === 'income').reduce((s, t) => s + t.amount, 0),
-    [filtered]
+    () =>
+      filtered.filter((t) => t.type === 'income').reduce((s, t) => s + t.amount, 0) +
+      debtCashflow.extraIncome,
+    [filtered, debtCashflow.extraIncome]
   );
+
   const totalExpense = useMemo(
-    () => filtered.filter((t) => t.type === 'expense').reduce((s, t) => s + t.amount, 0),
-    [filtered]
+    () =>
+      filtered.filter((t) => t.type === 'expense').reduce((s, t) => s + t.amount, 0) +
+      debtCashflow.extraExpense,
+    [filtered, debtCashflow.extraExpense]
   );
 
   return (
@@ -363,12 +453,13 @@ export default function App() {
             onSave={handleSaveTransaction}
           />
         )}
-        {(activeTab as string) === 'Debts' && (
+        {activeTab === 'Debts' && (
           <DebtsScreen
             debts={debts}
             onNavigate={setActiveTab}
             onAddDebt={handleAddDebt}
             onAddPayment={handleAddPayment}
+            onAddMoreDebt={handleAddMoreDebt}
             onDeleteDebt={handleDeleteDebt}
             onDeletePayment={handleDeletePayment}
           />

@@ -21,9 +21,10 @@ interface Props {
   debts: DebtRecord[];
   onNavigate: (tab: TabName) => void;
   onAddDebt: (
-    record: Omit<DebtRecord, 'id' | 'paidAmount' | 'payments' | 'settled' | 'createdAt'>
+    record: Omit<DebtRecord, 'id' | 'paidAmount' | 'payments' | 'additions' | 'settled' | 'createdAt'>
   ) => Promise<void>;
   onAddPayment: (debtId: string, paymentAmount: number, note?: string) => Promise<void>;
+  onAddMoreDebt?: (debtId: string, extraAmount: number, note?: string) => Promise<void>;
   onDeleteDebt: (debtId: string) => Promise<void>;
   onDeletePayment?: (debtId: string, paymentId: string) => Promise<void>;
 }
@@ -51,6 +52,20 @@ function buildPersonEntries(records: DebtRecord[]): TimelineRow[] {
       runningRemaining: 0,
     });
 
+    for (const add of rec.additions ?? []) {
+      raw.push({
+        id: add.id || `add-${rec.id}-${add.date}`,
+        debtId: rec.id,
+        personName: rec.personName,
+        direction: rec.direction,
+        kind: 'opening',
+        amount: add.amount,
+        date: add.date,
+        note: add.note ? `আরও বাকি: ${add.note}` : 'আরও বাকি যোগ',
+        runningRemaining: 0,
+      });
+    }
+
     const payments = rec.payments ?? [];
     const paymentsSum = payments.reduce((s, p) => s + p.amount, 0);
 
@@ -68,9 +83,10 @@ function buildPersonEntries(records: DebtRecord[]): TimelineRow[] {
       });
     });
 
-    // পুরনো/সিঙ্ক করা ডেটায় payments খালি থাকলে fallback জমা রো
+    const additionsSum = (rec.additions ?? []).reduce((s, a) => s + a.amount, 0);
+    const effectivePrincipal = rec.principalAmount + additionsSum;
     const missingPaid = Math.max(rec.paidAmount - paymentsSum, 0);
-    if (missingPaid > 0) {
+    if (missingPaid > 0 && effectivePrincipal >= rec.paidAmount) {
       raw.push({
         id: `paid-fallback-${rec.id}`,
         debtId: rec.id,
@@ -103,6 +119,7 @@ export function DebtsScreen({
   onNavigate,
   onAddDebt,
   onAddPayment,
+  onAddMoreDebt,
   onDeleteDebt,
   onDeletePayment,
 }: Props) {
@@ -114,8 +131,9 @@ export function DebtsScreen({
   const [note, setNote] = useState('');
 
   const [selectedPersonKey, setSelectedPersonKey] = useState<string | null>(null);
-  const [ledgerPayAmount, setLedgerPayAmount] = useState('');
-  const [ledgerPayNote, setLedgerPayNote] = useState('');
+  const [modalActionMode, setModalActionMode] = useState<'payment' | 'extraDebt'>('payment');
+  const [ledgerAmount, setLedgerAmount] = useState('');
+  const [ledgerNote, setLedgerNote] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const { totalReceivable, totalPayable } = useMemo(() => {
@@ -148,9 +166,10 @@ export function DebtsScreen({
       const key = normalizePartyKey(d.personName);
       const rem = Math.max(d.principalAmount - d.paidAmount, 0);
       const payments = d.payments ?? [];
+      const additions = d.additions ?? [];
       const paymentsSum = payments.reduce((s, p) => s + p.amount, 0);
       const fallbackCount = Math.max(d.paidAmount - paymentsSum, 0) > 0 ? 1 : 0;
-      const count = 1 + payments.length + fallbackCount;
+      const count = 1 + additions.length + payments.length + fallbackCount;
 
       const existing = map.get(key);
       if (!existing) {
@@ -199,7 +218,7 @@ export function DebtsScreen({
     const totalPrincipal = personRecords.reduce((s, r) => s + r.principalAmount, 0);
     const totalPaid = personRecords.reduce((s, r) => s + r.paidAmount, 0);
     const totalRemaining = Math.max(totalPrincipal - totalPaid, 0);
-    const activeDebtForPayment =
+    const activeDebtForAction =
       personRecords.find((r) => r.principalAmount - r.paidAmount > 0) ?? personRecords[0];
 
     const personRows = buildPersonEntries(personRecords);
@@ -213,7 +232,7 @@ export function DebtsScreen({
       totalPaid,
       totalRemaining,
       records: personRecords,
-      activeDebtForPayment,
+      activeDebtForAction,
       personRows,
     };
   }, [debts, selectedPersonKey]);
@@ -243,26 +262,42 @@ export function DebtsScreen({
     }
   };
 
-  const handleLedgerPayment = async () => {
+  const handleModalSubmit = async () => {
     if (!selectedLedger) return;
-    const target = selectedLedger.activeDebtForPayment;
-    const targetRem = Math.max(target.principalAmount - target.paidAmount, 0);
-    const parsed = parseFloat(ledgerPayAmount);
+    const target = selectedLedger.activeDebtForAction;
+    const parsed = parseFloat(ledgerAmount);
 
     if (Number.isNaN(parsed) || parsed <= 0) {
-      Alert.alert('Invalid Amount', 'কত টাকা দিল/নিয়েছে তা লিখুন।');
-      return;
-    }
-    if (parsed > targetRem) {
-      Alert.alert('Too High', `এই খাতায় বাকি আছে মাত্র ৳${targetRem.toLocaleString()}।`);
+      Alert.alert('Invalid Amount', 'সঠিক টাকার পরিমাণ লিখুন।');
       return;
     }
 
     try {
       setIsSubmitting(true);
-      await onAddPayment(target.id, parsed, ledgerPayNote.trim() || undefined);
-      setLedgerPayAmount('');
-      setLedgerPayNote('');
+
+      if (modalActionMode === 'extraDebt') {
+        if (onAddMoreDebt) {
+          await onAddMoreDebt(target.id, parsed, ledgerNote.trim() || undefined);
+        } else {
+          await onAddDebt({
+            personName: selectedLedger.personName,
+            phone: selectedLedger.phone,
+            principalAmount: parsed,
+            direction: selectedLedger.direction,
+            note: ledgerNote.trim() || 'আরও বাকি যোগ',
+          });
+        }
+      } else {
+        const targetRem = Math.max(target.principalAmount - target.paidAmount, 0);
+        if (parsed > targetRem) {
+          Alert.alert('Too High', `এই খাতায় বাকি আছে মাত্র ৳${targetRem.toLocaleString()}।`);
+          return;
+        }
+        await onAddPayment(target.id, parsed, ledgerNote.trim() || undefined);
+      }
+
+      setLedgerAmount('');
+      setLedgerNote('');
     } finally {
       setIsSubmitting(false);
     }
@@ -398,7 +433,10 @@ export function DebtsScreen({
               key={p.key}
               style={styles.partyRow}
               activeOpacity={0.8}
-              onPress={() => setSelectedPersonKey(p.key)}
+              onPress={() => {
+                setSelectedPersonKey(p.key);
+                setModalActionMode('payment');
+              }}
             >
               <View style={{ flex: 1 }}>
                 <Text style={styles.personName}>{p.personName}</Text>
@@ -434,7 +472,10 @@ export function DebtsScreen({
                 key={tx.id}
                 style={styles.txRow}
                 activeOpacity={0.8}
-                onPress={() => setSelectedPersonKey(normalizePartyKey(tx.personName))}
+                onPress={() => {
+                  setSelectedPersonKey(normalizePartyKey(tx.personName));
+                  setModalActionMode('payment');
+                }}
               >
                 <View style={styles.txLeft}>
                   <View
@@ -477,7 +518,6 @@ export function DebtsScreen({
         )}
       </View>
 
-      {/* শুধু সিলেক্টেড ব্যক্তির সব বাকি + সব কিস্তি */}
       <Modal
         visible={Boolean(selectedLedger)}
         transparent
@@ -618,29 +658,79 @@ export function DebtsScreen({
               ))}
             </ScrollView>
 
-            {selectedLedger && selectedLedger.totalRemaining > 0 && (
+            {selectedLedger && (
               <View style={styles.ledgerPayBox}>
+                <View style={styles.modalModeRow}>
+                  <TouchableOpacity
+                    style={[
+                      styles.modalModeBtn,
+                      modalActionMode === 'payment' && styles.modePayActive,
+                    ]}
+                    onPress={() => setModalActionMode('payment')}
+                  >
+                    <Text
+                      style={[
+                        styles.modalModeText,
+                        modalActionMode === 'payment' && styles.white,
+                      ]}
+                    >
+                      জমা / কিস্তি
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.modalModeBtn,
+                      modalActionMode === 'extraDebt' && styles.modeExtraActive,
+                    ]}
+                    onPress={() => setModalActionMode('extraDebt')}
+                  >
+                    <Text
+                      style={[
+                        styles.modalModeText,
+                        modalActionMode === 'extraDebt' && styles.white,
+                      ]}
+                    >
+                      + বাকি যোগ
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
                 <TextInput
                   style={styles.payInput}
-                  placeholder={`কত টাকা দিল (বাকি ৳${selectedLedger.totalRemaining.toLocaleString()})`}
+                  placeholder={
+                    modalActionMode === 'extraDebt'
+                      ? 'আরও কত টাকা বাকি হলো (৳)'
+                      : `কত টাকা দিল (বাকি ৳${selectedLedger.totalRemaining.toLocaleString()})`
+                  }
                   placeholderTextColor="#9CA3AF"
                   keyboardType="numeric"
-                  value={ledgerPayAmount}
-                  onChangeText={setLedgerPayAmount}
+                  value={ledgerAmount}
+                  onChangeText={setLedgerAmount}
                 />
                 <TextInput
                   style={styles.payInput}
-                  placeholder="নোট (ঐচ্ছিক, যেমন: বিকাশ/ক্যাশ)"
+                  placeholder={
+                    modalActionMode === 'extraDebt'
+                      ? 'নোট (ঐচ্ছিক, যেমন: চাল/ডাল)'
+                      : 'নোট (ঐচ্ছিক, যেমন: বিকাশ/ক্যাশ)'
+                  }
                   placeholderTextColor="#9CA3AF"
-                  value={ledgerPayNote}
-                  onChangeText={setLedgerPayNote}
+                  value={ledgerNote}
+                  onChangeText={setLedgerNote}
                 />
                 <TouchableOpacity
-                  style={[styles.addBtn, isSubmitting && { opacity: 0.7 }]}
+                  style={[
+                    styles.addBtn,
+                    modalActionMode === 'extraDebt' && { backgroundColor: '#DC2626' },
+                    isSubmitting && { opacity: 0.7 },
+                  ]}
                   disabled={isSubmitting}
-                  onPress={handleLedgerPayment}
+                  onPress={handleModalSubmit}
                 >
-                  <Text style={styles.addBtnText}>জমা সেভ করুন</Text>
+                  <Text style={styles.addBtnText}>
+                    {modalActionMode === 'extraDebt' ? 'বাকি যোগ করুন' : 'জমা সেভ করুন'}
+                  </Text>
                 </TouchableOpacity>
               </View>
             )}
@@ -789,6 +879,17 @@ const styles = StyleSheet.create({
   deleteRecordBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 10, paddingVertical: 6 },
   deleteRecordText: { fontSize: 12, color: '#DC2626', fontWeight: '600' },
   ledgerPayBox: { paddingTop: 12, borderTopWidth: 1, borderTopColor: '#E5E7EB' },
+  modalModeRow: { flexDirection: 'row', gap: 8, marginBottom: 10 },
+  modalModeBtn: {
+    flex: 1,
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: '#EFEFF5',
+    alignItems: 'center',
+  },
+  modePayActive: { backgroundColor: '#059669' },
+  modeExtraActive: { backgroundColor: '#DC2626' },
+  modalModeText: { fontSize: 12, fontWeight: '700', color: '#374151' },
   payInput: {
     backgroundColor: '#F9FAFB',
     borderWidth: 1,
