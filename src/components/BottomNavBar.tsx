@@ -16,23 +16,31 @@ export function BottomNavBar({ activeTab, isConnected, onSelectTab, onSyncPress 
   return (
     <View style={styles.bar}>
       <TouchableOpacity style={styles.item} onPress={() => onSelectTab('Home')}>
-        <Icon name="home-variant" size={26} color={activeTab === 'Home' ? '#6C3BFF' : '#9CA3AF'} />
+        <Icon name="home-variant" size={25} color={activeTab === 'Home' ? '#6C3BFF' : '#9CA3AF'} />
       </TouchableOpacity>
 
       <TouchableOpacity style={styles.item} onPress={() => onSelectTab('Analytics')}>
-        <Icon name="chart-bar" size={26} color={activeTab === 'Analytics' ? '#6C3BFF' : '#9CA3AF'} />
+        <Icon name="chart-bar" size={25} color={activeTab === 'Analytics' ? '#6C3BFF' : '#9CA3AF'} />
       </TouchableOpacity>
 
       <TouchableOpacity style={styles.fab} onPress={() => onSelectTab('Add')}>
         <Icon name="plus" size={30} color="#FFF" />
       </TouchableOpacity>
 
+      <TouchableOpacity style={styles.item} onPress={() => onSelectTab('Debts')}>
+        <Icon
+          name="account-cash-outline"
+          size={25}
+          color={activeTab === 'Debts' ? '#6C3BFF' : '#9CA3AF'}
+        />
+      </TouchableOpacity>
+
       <TouchableOpacity style={styles.item} onPress={onSyncPress}>
-        <Icon name="database-sync" size={24} color={isConnected ? '#10B981' : '#9CA3AF'} />
+        <Icon name="database-sync" size={23} color={isConnected ? '#10B981' : '#9CA3AF'} />
       </TouchableOpacity>
 
       <TouchableOpacity style={styles.item} onPress={() => onSelectTab('Profile')}>
-        <Icon name="account-outline" size={26} color={activeTab === 'Profile' ? '#6C3BFF' : '#9CA3AF'} />
+        <Icon name="account-outline" size={25} color={activeTab === 'Profile' ? '#6C3BFF' : '#9CA3AF'} />
       </TouchableOpacity>
     </View>
   );
@@ -51,12 +59,13 @@ const styles = StyleSheet.create({
     position: 'absolute',
     bottom: 0,
     width,
+    paddingHorizontal: 6,
   },
-  item: { padding: 10 },
+  item: { padding: 8 },
   fab: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     backgroundColor: '#6C3BFF',
     alignItems: 'center',
     justifyContent: 'center',

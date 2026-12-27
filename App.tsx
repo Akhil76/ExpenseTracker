@@ -11,10 +11,12 @@ import {
 import { BottomNavBar } from './src/components/BottomNavBar';
 import { AddTransactionScreen } from './src/screens/AddTransactionScreen';
 import { AnalyticsScreen } from './src/screens/AnalyticsScreen';
+import { DebtsScreen } from './src/screens/DebtsScreen';
 import { HomeScreen } from './src/screens/HomeScreen';
 import { ProfileScreen } from './src/screens/ProfileScreen';
-import { FilterPeriod, TabName, Transaction } from './src/types/expense';
+import { DebtPayment, DebtRecord, FilterPeriod, TabName, Transaction } from './src/types/expense';
 import { filterTransactionsByPeriod } from './src/utils/dateFilter';
+import { loadLocalDebts, saveLocalDebts } from './src/utils/debtStorage';
 
 const SEED_TRANSACTIONS: Transaction[] = [
   {
@@ -37,6 +39,55 @@ const SEED_TRANSACTIONS: Transaction[] = [
   },
 ];
 
+function mergePayments(
+  existing: DebtPayment[] = [],
+  incoming: DebtPayment[] = []
+): DebtPayment[] {
+  const map = new Map<string, DebtPayment>();
+  for (const p of [...existing, ...incoming]) {
+    if (p?.id) {
+      map.set(p.id, p);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => b.date.localeCompare(a.date));
+}
+
+function mergeDebtRecords(localDebts: DebtRecord[], remoteDebts: DebtRecord[]): DebtRecord[] {
+  const map = new Map<string, DebtRecord>();
+
+  for (const item of [...localDebts, ...remoteDebts]) {
+    const normalizedPayments = mergePayments([], item.payments ?? []);
+    const prev = map.get(item.id);
+
+    if (!prev) {
+      map.set(item.id, {
+        ...item,
+        payments: normalizedPayments,
+      });
+      continue;
+    }
+
+    const mergedPayments = mergePayments(prev.payments ?? [], normalizedPayments);
+    const paymentsSum = mergedPayments.reduce((sum, p) => sum + p.amount, 0);
+    const maxPaid = Math.min(
+      item.principalAmount,
+      Math.max(prev.paidAmount ?? 0, item.paidAmount ?? 0, paymentsSum)
+    );
+
+    map.set(item.id, {
+      ...prev,
+      ...item,
+      phone: item.phone ?? prev.phone,
+      note: item.note ?? prev.note,
+      payments: mergedPayments,
+      paidAmount: maxPaid,
+      settled: maxPaid >= item.principalAmount,
+    });
+  }
+
+  return Array.from(map.values());
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabName>('Home');
   const [filter, setFilter] = useState<FilterPeriod>('Monthly');
@@ -48,19 +99,80 @@ export default function App() {
   const [isSaving, setIsSaving] = useState<boolean>(false);
 
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [debts, setDebts] = useState<DebtRecord[]>([]);
 
   useEffect(() => {
     configureGoogleDrive();
     (async () => {
-      const local = await loadLocalTransactions();
-      if (local.length > 0) {
-        setTransactions(local);
+      const [localTx, localDebts] = await Promise.all([
+        loadLocalTransactions(),
+        loadLocalDebts(),
+      ]);
+
+      if (localTx.length > 0) {
+        setTransactions(localTx);
       } else {
         setTransactions(SEED_TRANSACTIONS);
         await saveLocalTransactions(SEED_TRANSACTIONS);
       }
+
+      const normalizedDebts = localDebts.map((d) => ({
+        ...d,
+        payments: mergePayments([], d.payments ?? []),
+      }));
+      setDebts(normalizedDebts);
     })();
   }, []);
+
+  const syncBothToDrive = async (
+    token: string,
+    nextTransactions: Transaction[],
+    nextDebts: DebtRecord[]
+  ) => {
+    try {
+      setIsSyncing(true);
+      await (syncToDrive as any)(token, nextTransactions, nextDebts);
+    } catch {
+      Alert.alert('Saved Locally', 'Drive sync failed; your data is safe on this device.');
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const applyDriveBundle = async (
+    token: string,
+    currentTx: Transaction[],
+    currentDebts: DebtRecord[]
+  ) => {
+    const rawResult: any = await initOrLoadDriveDB(token);
+
+    if (Array.isArray(rawResult)) {
+      if (rawResult.length > 0) {
+        setTransactions(rawResult);
+        await saveLocalTransactions(rawResult);
+      } else if (currentTx.length > 0 || currentDebts.length > 0) {
+        await (syncToDrive as any)(token, currentTx, currentDebts);
+      }
+      return;
+    }
+
+    const driveTx: Transaction[] = rawResult?.transactions ?? [];
+    const driveDebts: DebtRecord[] = rawResult?.debts ?? [];
+
+    if (driveTx.length > 0 || driveDebts.length > 0) {
+      const mergedDebts = mergeDebtRecords(currentDebts, driveDebts);
+      const nextTx = driveTx.length > 0 ? driveTx : currentTx;
+
+      setTransactions(nextTx);
+      setDebts(mergedDebts);
+      await Promise.all([
+        saveLocalTransactions(nextTx),
+        saveLocalDebts(mergedDebts),
+      ]);
+    } else if (currentTx.length > 0 || currentDebts.length > 0) {
+      await (syncToDrive as any)(token, currentTx, currentDebts);
+    }
+  };
 
   const handleGoogleLogin = async () => {
     try {
@@ -70,12 +182,7 @@ export default function App() {
       setUserName(name);
       setAccessToken(token);
 
-      const driveData = await initOrLoadDriveDB(token);
-      if (driveData.length > 0) {
-        setTransactions(driveData);
-      } else {
-        await syncToDrive(token, transactions);
-      }
+      await applyDriveBundle(token, transactions, debts);
       Alert.alert('Connected', `Google Drive DB active for ${email}`);
     } catch (err: any) {
       Alert.alert('Google Sign-In Failed', err?.message || 'Could not connect to Google Drive');
@@ -91,8 +198,7 @@ export default function App() {
     }
     try {
       setIsSyncing(true);
-      const latest = await initOrLoadDriveDB(accessToken);
-      setTransactions(latest);
+      await applyDriveBundle(accessToken, transactions, debts);
       Alert.alert('Synced', 'Latest backup loaded from Google Drive.');
     } catch (err: any) {
       Alert.alert('Sync Error', err?.message || 'Drive sync failed');
@@ -103,27 +209,116 @@ export default function App() {
 
   const handleSaveTransaction = async (newItem: Omit<Transaction, '_id'>) => {
     const newTx: Transaction = { ...newItem, _id: Date.now().toString() };
-    const updated = [newTx, ...transactions];
+    const updatedTx = [newTx, ...transactions];
 
-    setTransactions(updated);
+    setTransactions(updatedTx);
     setActiveTab('Home');
-    await saveLocalTransactions(updated);
+    await saveLocalTransactions(updatedTx);
 
     if (accessToken) {
-      try {
-        setIsSaving(true);
-        setIsSyncing(true);
-        await syncToDrive(accessToken, updated);
-      } catch {
-        Alert.alert('Saved Locally', 'Drive sync failed; your data is safe on this device.');
-      } finally {
-        setIsSaving(false);
-        setIsSyncing(false);
-      }
+      setIsSaving(true);
+      await syncBothToDrive(accessToken, updatedTx, debts);
+      setIsSaving(false);
     }
   };
 
-  const filtered = useMemo(() => filterTransactionsByPeriod(transactions, filter), [transactions, filter]);
+  const handleAddDebt = async (
+    record: Omit<DebtRecord, 'id' | 'paidAmount' | 'payments' | 'settled' | 'createdAt'>
+  ) => {
+    const newDebt: DebtRecord = {
+      ...record,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      paidAmount: 0,
+      payments: [],
+      settled: false,
+      createdAt: new Date().toISOString().slice(0, 10),
+    };
+    const updatedDebts = [newDebt, ...debts];
+
+    setDebts(updatedDebts);
+    await saveLocalDebts(updatedDebts);
+
+    if (accessToken) {
+      await syncBothToDrive(accessToken, transactions, updatedDebts);
+    }
+  };
+
+  const handleAddPayment = async (debtId: string, paymentAmount: number, note?: string) => {
+    const today = new Date().toISOString().slice(0, 10);
+
+    const updatedDebts = debts.map((item) => {
+      if (item.id !== debtId) return item;
+
+      const newPayment: DebtPayment = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        amount: paymentAmount,
+        date: today,
+        note,
+      };
+
+      const nextPayments = mergePayments([newPayment], item.payments ?? []);
+      const nextPaid = Math.min(
+        item.principalAmount,
+        nextPayments.reduce((sum, p) => sum + p.amount, 0)
+      );
+
+      return {
+        ...item,
+        paidAmount: nextPaid,
+        payments: nextPayments,
+        settled: nextPaid >= item.principalAmount,
+      };
+    });
+
+    setDebts(updatedDebts);
+    await saveLocalDebts(updatedDebts);
+
+    if (accessToken) {
+      await syncBothToDrive(accessToken, transactions, updatedDebts);
+    }
+  };
+
+  const handleDeletePayment = async (debtId: string, paymentId: string) => {
+    const updatedDebts = debts.map((item) => {
+      if (item.id !== debtId) return item;
+
+      const remainingPayments = (item.payments ?? []).filter((p) => p.id !== paymentId);
+      const nextPaid = Math.min(
+        item.principalAmount,
+        remainingPayments.reduce((sum, p) => sum + p.amount, 0)
+      );
+
+      return {
+        ...item,
+        paidAmount: nextPaid,
+        payments: remainingPayments,
+        settled: nextPaid >= item.principalAmount,
+      };
+    });
+
+    setDebts(updatedDebts);
+    await saveLocalDebts(updatedDebts);
+
+    if (accessToken) {
+      await syncBothToDrive(accessToken, transactions, updatedDebts);
+    }
+  };
+
+  const handleDeleteDebt = async (debtId: string) => {
+    const updatedDebts = debts.filter((item) => item.id !== debtId);
+
+    setDebts(updatedDebts);
+    await saveLocalDebts(updatedDebts);
+
+    if (accessToken) {
+      await syncBothToDrive(accessToken, transactions, updatedDebts);
+    }
+  };
+
+  const filtered = useMemo(
+    () => filterTransactionsByPeriod(transactions, filter),
+    [transactions, filter]
+  );
   const totalIncome = useMemo(
     () => filtered.filter((t) => t.type === 'income').reduce((s, t) => s + t.amount, 0),
     [filtered]
@@ -168,11 +363,21 @@ export default function App() {
             onSave={handleSaveTransaction}
           />
         )}
+        {(activeTab as string) === 'Debts' && (
+          <DebtsScreen
+            debts={debts}
+            onNavigate={setActiveTab}
+            onAddDebt={handleAddDebt}
+            onAddPayment={handleAddPayment}
+            onDeleteDebt={handleDeleteDebt}
+            onDeletePayment={handleDeletePayment}
+          />
+        )}
         {activeTab === 'Profile' && (
           <ProfileScreen
             userName={userName}
             userEmail={userEmail}
-            totalEntries={transactions.length}
+            totalEntries={transactions.length + debts.length}
             isConnected={Boolean(accessToken)}
             onNavigate={setActiveTab}
             onGoogleLogin={handleGoogleLogin}
